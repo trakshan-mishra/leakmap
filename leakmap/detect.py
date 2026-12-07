@@ -18,6 +18,7 @@ import yaml
 from . import protobuf
 from .model import CONFIDENCE_RANK, Event, Finding, mask
 from .validators import VALIDATORS
+from .vendors import UNKNOWN_COUNTRY, resolve
 
 MAX_BODY = 5 * 1024 * 1024
 MAX_JSON_DEPTH = 4  # JSON encoded inside JSON strings, common in tracing SDKs
@@ -61,6 +62,13 @@ class Detector:
 
 
 CONTEXT_WINDOW = 40
+
+# A source-file path in a stack trace ("/home/ci/7186.../app/x.py"). Digit runs in its
+# directory names are build or temp ids, not Aadhaar or card numbers.
+SOURCE_PATH = re.compile(
+    r"(?:[A-Za-z]:)?[\\/](?:[^\s'\"<>|:*?\\/]+[\\/])+[^\s'\"<>|:*?\\/]+"
+    r"\.(?:py[cdiw]?|pyx|js|mjs|cjs|jsx|ts|tsx|go|rb|java|kt|rs|php|cs|cc|cpp|hpp|so|dylib|dll)\b"
+)
 
 
 # Empty form fields: "None", "N/A", "[Checkboxes]", "____".
@@ -161,7 +169,7 @@ def scan_value(value: str, key: str) -> list[tuple[str, str, str]]:
             for rule in fields:
                 if rule.matches(label, text, labelled=True):
                     out.append((rule.category, text, rule.confidence))
-    claimed: list[tuple[int, int]] = []
+    claimed: list[tuple[int, int]] = [m.span() for m in SOURCE_PATH.finditer(value)]
     for det in detectors:
         for m in det.regex.finditer(value):
             start, end = m.span()
@@ -311,7 +319,82 @@ def from_base64(s: str):
     return text
 
 
-def scan_body(body: bytes, content_type: str, query=(), form_fields=None, path: str = ""):
+# Credentials a client sends to the vendor it is calling. Expected for a known vendor,
+# but the same header going to an unclassified host is a secret leaving the app.
+AUTH_HEADERS = frozenset({
+    "authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key",
+    "x-sentry-auth", "dd-api-key", "x-auth-token", "x-access-token",
+})
+# Protocol headers that carry no data of the caller's.
+SKIP_HEADERS = frozenset({
+    "host", "content-length", "content-type", "content-encoding", "transfer-encoding",
+    "accept", "accept-encoding", "accept-language", "connection", "keep-alive", "te",
+    "upgrade", "expect", "cache-control", "pragma", "if-none-match", "if-modified-since",
+})
+
+
+@lru_cache(maxsize=1)
+def key_owners() -> tuple[tuple[str, re.Pattern[str], tuple[str, ...]], ...]:
+    """(id, pattern, vendors) for key formats one company issues; see detectors.yaml."""
+    text = resources.files("leakmap.data").joinpath("detectors.yaml").read_text()
+    return tuple((e["id"], re.compile(e["pattern"]), tuple(e["vendors"]))
+                 for e in yaml.safe_load(text)["key_owners"])
+
+
+def owned_elsewhere(text: str, vendor_id: str) -> bool:
+    """True when text holds a key whose format belongs to a vendor other than vendor_id."""
+    for _, pattern, owners in key_owners():
+        if pattern.search(text) and not any(
+                vendor_id == o or (o.endswith("-") and vendor_id.startswith(o)) for o in owners):
+            return True
+    return False
+
+
+def hides_foreign_key(value: str, vendor_id: str) -> bool:
+    """owned_elsewhere for value and its decoded forms (base64, JSON), so wrapping cannot hide a key."""
+    return any(owned_elsewhere(t, vendor_id) for t in [value, *(text for _, _, text in walk_text(value, "", ""))])
+
+
+def header_leaves(headers, host: str = ""):
+    """Leaves for request headers, cookies split into pairs.
+
+    To a known vendor, credential headers and cookies are skipped unless they hold another
+    company's key. To an unclassified host everything is scanned.
+    """
+    vendor_id = ""
+    if host and (vendor := resolve(host)).country != UNKNOWN_COUNTRY:
+        vendor_id = vendor.id
+    leaves = []
+    for name, value in headers:
+        name = name.lower()
+        if name in SKIP_HEADERS:
+            continue
+        if vendor_id and name in AUTH_HEADERS and not hides_foreign_key(
+                value.partition(" ")[2] or value, vendor_id):
+            continue
+        if name == "cookie":
+            for pair in value.split(";"):
+                k, _, v = pair.strip().partition("=")
+                v = unquote(v)
+                if not v:
+                    continue
+                # A vendor's own session cookies going back to it are expected, like its credentials.
+                if vendor_id and not hides_foreign_key(v, vendor_id):
+                    continue
+                leaves.extend(walk_text(v, f"header.cookie.{k}", k))
+            continue
+        if name in AUTH_HEADERS:
+            # "Bearer <token>" / "Basic <base64>": scan the credential on its own so it decodes.
+            scheme, _, cred = value.partition(" ")
+            if cred and scheme.isalpha():
+                leaves.extend(walk_text(cred, f"header.{name}", name))
+                continue
+        leaves.extend(walk_text(value, f"header.{name}", name))
+    return leaves
+
+
+def scan_body(body: bytes, content_type: str, query=(), form_fields=None, path: str = "",
+              headers=(), host: str = ""):
     """Return (inspected_kind, [(field_path, category, raw_match, confidence)]).
 
     path is the URL path; it is percent-decoded and scanned as one value, so
@@ -321,7 +404,9 @@ def scan_body(body: bytes, content_type: str, query=(), form_fields=None, path: 
     benchmark uses this directly to score exact values.
     """
     kind, leaves = _parse_body(body, content_type, form_fields)
-    leaves = [(f"query.{k}", k, v) for k, v in query] + list(leaves)
+    # Query values go through walk like body values, so base64 and JSON in them are decoded.
+    leaves = [leaf for k, v in query for leaf in walk_text(v, f"query.{k}", k)] + list(leaves)
+    leaves = header_leaves(headers, host) + leaves
     if path:
         leaves.insert(0, ("url.path", "path", unquote(path.split("?", 1)[0])))
     return kind, [
@@ -340,8 +425,9 @@ def inspect_request(
     body: bytes,
     form_fields=None,
     ts: float | None = None,
+    headers: list[tuple[str, str]] | tuple = (),
 ) -> Event:
-    kind, matches = scan_body(body, content_type, query, form_fields, path)
+    kind, matches = scan_body(body, content_type, query, form_fields, path, headers, host)
     found: dict[tuple[str, str], Finding] = {}
     for field_path, category, matched, confidence in matches:
         slot = (category, field_path)

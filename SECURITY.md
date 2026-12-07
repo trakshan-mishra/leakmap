@@ -25,4 +25,4 @@ Known advisories that are accepted, and why:
 
 | Package | Advisories | Why it's accepted |
 |---|---|---|
-| tornado 6.5.10 | CVE-2026-116577, CVE-2026-115927, CVE-2026-116578 (fixed in 6.6) | All three are in tornado's HTTP server. mitmproxy 12.3.1 (latest) requires `tornado<=6.5.10`, and uses tornado only for `mitmweb` and the console UI. leakmap runs `mitmdump`; a probe in a real run showed no `tornado` module is loaded. This is removed once a mitmproxy release allows tornado 6.6. |
+| tornado 6.5.10 | CVE-2026-116577, CVE-2026-115927, CVE-2026-116578 (fixed in 6.6); CVE-2026-126347 (fixed in 6.6.1, the incomplete fix for CVE-2026-116578's `RedirectHandler` open redirect) | All four are in tornado's HTTP server. mitmproxy 12.3.1 (latest) requires `tornado<=6.5.10`, and uses tornado only for `mitmweb` and the console UI. leakmap runs `mitmdump`; a probe in a real run showed no `tornado` module is loaded. This is removed once a mitmproxy release allows tornado 6.6. |

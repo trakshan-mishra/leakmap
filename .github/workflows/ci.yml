@@ -61,6 +61,7 @@ jobs:
           --ignore-vuln CVE-2026-116577
           --ignore-vuln CVE-2026-115927
           --ignore-vuln CVE-2026-116578
+          --ignore-vuln CVE-2026-126347
       # torch comes from the PyTorch CPU index, which pip-audit cannot look up; ask OSV directly.
       - name: torch advisories (OSV)
         run: |
