@@ -257,3 +257,178 @@ def test_field_value_is_reported_once():
 def test_secret_excludes_surrounding_punctuation(text, secret):
     from leakmap.detect import scan_value
     assert [m for c, m, _ in scan_value(text, "content") if c == "secret"] == [secret]
+
+
+# --- query strings, headers and cookies (exfiltration channels) ---
+
+FAKE_KEY = "sk-ant-api03-" + "Q7f2" * 22 + "AA"
+FAKE_GH = "ghp_aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY2z3A"
+
+
+def b64(s, alt=False):
+    import base64
+    return (base64.urlsafe_b64encode if alt else base64.b64encode)(s.encode()).decode()
+
+
+def request_findings(host="collect.example.net", query=(), headers=(), path="/c"):
+    event = inspect_request("GET", host, path, list(query), "", b"", headers=list(headers))
+    return sorted((f.category, f.field) for f in event.findings)
+
+
+@pytest.mark.parametrize("value", [
+    b64(FAKE_KEY),
+    b64(f"ANTHROPIC_API_KEY={FAKE_KEY}\n"),
+    b64(b64(FAKE_KEY)),
+    b64(FAKE_KEY, alt=True),
+    json.dumps({"k": FAKE_KEY}),
+])
+def test_encoded_values_in_query_are_decoded(value):
+    found = request_findings(query=[("d", value)])
+    assert any(c == "secret" and f.startswith("query.d") for c, f in found), found
+
+
+def test_plain_query_still_found():
+    assert request_findings(query=[("email", "rahul@gmail.com")]) == [("email", "query.email")]
+
+
+def test_secret_in_custom_header_is_found():
+    assert request_findings(headers=[("X-Debug", FAKE_KEY)]) == [("secret", "header.x-debug")]
+
+
+def test_secret_in_cookie_is_found():
+    found = request_findings(headers=[("Cookie", f"theme=dark; sid={FAKE_GH}")])
+    assert found == [("secret", "header.cookie.sid")]
+
+
+def test_vendor_credentials_to_their_own_vendor_are_not_reported():
+    headers = [("Authorization", f"Bearer {FAKE_KEY}"), ("x-api-key", FAKE_KEY)]
+    assert request_findings(host="api.anthropic.com", headers=headers) == []
+
+
+def test_credentials_to_an_unclassified_host_are_reported():
+    assert request_findings(headers=[("Authorization", f"Bearer {FAKE_KEY}")]) == [
+        ("secret", "header.authorization")]
+    basic = b64(f"user:{FAKE_GH}")
+    assert request_findings(headers=[("Authorization", f"Basic {basic}")]) == [
+        ("secret", "header.authorization(base64)")]
+
+
+def test_ordinary_headers_have_no_findings():
+    headers = [
+        ("User-Agent", "OpenAI/Python 3.65.0"), ("X-Stainless-OS", "MacOS"),
+        ("X-Stainless-Runtime-Version", "3.12.16"), ("X-Stainless-Retry-Count", "0"),
+        ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+        ("Accept", "application/json"), ("Content-Length", "234567890124"),
+        ("Cookie", "session=550e8400-e29b-41d4-a716-446655440000; _ga=GA1.2.1234567890.1700000000"),
+        ("X-Request-Id", "req_011CQ2b7gZ8zYwPq3rT"),
+    ]
+    assert request_findings(headers=headers) == []
+
+
+@pytest.mark.parametrize("value,key", [
+    (f"/private/tmp/s/{AADHAAR}/scratch/app.py", "abs_path"),
+    (f"<module 'sentry_sdk' from '/home/ci/{AADHAAR}/site-packages/sentry_sdk/__init__.py'>", "sentry_sdk"),
+    (f"C:\\runner\\{AADHAAR}\\src\\main.ts", "filename"),
+])
+def test_digits_in_source_file_paths_are_not_aadhaar(value, key):
+    assert cats(value, key) == []
+
+
+def test_aadhaar_outside_source_paths_still_found():
+    assert cats(f"customer aadhaar {AADHAAR} uploaded to /srv/app/kyc.py", "content") == ["aadhaar"]
+    assert cats(AADHAAR, "value") == ["aadhaar"]
+
+
+FAKE_OPENAI = "sk-proj-" + "Zx9" * 16
+FAKE_AWS = "AKIAZ7QW3ER5TY8UI2OP"
+FAKE_GOOGLE = "AIza" + "Sy" + "B7" * 16 + "q"
+FAKE_GITLAB = "glpat-" + "x7Kq" * 6
+
+
+@pytest.mark.parametrize("host,header,value,field", [
+    ("api.openai.com", "Authorization", f"Bearer {FAKE_KEY}", "header.authorization"),
+    ("api.anthropic.com", "x-api-key", FAKE_OPENAI, "header.x-api-key"),
+    ("api.stripe.com", "Authorization", f"Basic {b64(FAKE_GH + ':')}", "header.authorization(base64)"),
+    ("api.openai.com", "Authorization", f"Bearer {FAKE_GITLAB}", "header.authorization"),
+])
+def test_another_vendors_key_in_a_credential_header_is_reported(host, header, value, field):
+    assert request_findings(host=host, headers=[(header, value)]) == [("secret", field)]
+
+
+@pytest.mark.parametrize("host,header,value", [
+    ("api.anthropic.com", "x-api-key", FAKE_KEY),
+    ("api.openai.com", "Authorization", f"Bearer {FAKE_OPENAI}"),
+    ("my-bucket.s3.amazonaws.com", "Authorization", f"AWS4-HMAC-SHA256 Credential={FAKE_AWS}/20261207/us-east-1/s3/aws4_request"),
+    ("firestore.googleapis.com", "x-goog-api-key", FAKE_GOOGLE),
+    ("api.github.com", "Authorization", f"token {FAKE_GH}"),
+    ("abcdefghijkl.supabase.co", "Authorization",
+     "Bearer eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYW5vbiIsImlzcyI6InN1cGFiYXNlIn0.c2lnbmF0dXJlX3BhcnRfaGVyZQ"),
+    ("o450123.ingest.us.sentry.io", "X-Sentry-Auth", "Sentry sentry_key=abc123, sentry_version=7"),
+])
+def test_a_vendors_own_credentials_are_not_reported(host, header, value):
+    assert request_findings(host=host, headers=[(header, value)]) == []
+    # The same header to an unclassified host is reported, so the skip above is what hides it.
+    assert request_findings(headers=[(header, value)]) != []
+
+
+def test_shared_key_formats_to_a_known_vendor_are_not_attributed():
+    # Plain "sk-" keys are issued by OpenAI and many OpenAI-compatible providers, so the
+    # owner is unknown and the header is skipped. Documented limit, not a guarantee.
+    plain = "sk-" + "Ab1" * 16
+    assert request_findings(host="api.anthropic.com", headers=[("x-api-key", plain)]) == []
+
+
+SESSION_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1XzE4NDIiLCJleHAiOjE3MDAwMDAwMDB9.c2lnbmF0dXJlX3BhcnRfaGVyZQ"
+
+
+def test_a_vendors_own_session_cookie_is_not_reported():
+    cookie = [("Cookie", f"session={SESSION_JWT}; theme=dark")]
+    assert request_findings(host="api.stripe.com", headers=cookie) == []
+    assert request_findings(headers=cookie) == [("secret", "header.cookie.session")]
+
+
+@pytest.mark.parametrize("host,cookie,field", [
+    ("api.openai.com", f"sid={FAKE_KEY}", "header.cookie.sid"),
+    ("api.stripe.com", f"blob={b64(FAKE_GH)}", "header.cookie.blob(base64)"),
+])
+def test_another_vendors_key_in_a_cookie_is_reported(host, cookie, field):
+    assert request_findings(host=host, headers=[("Cookie", cookie)]) == [("secret", field)]
+
+
+# One fake example per key_owners entry in detectors.yaml, built from pieces so no literal
+# looks like a live key. A new entry without an example here fails the test below.
+KEY_EXAMPLES = {
+    "anthropic_key": FAKE_KEY,
+    "openai_key": FAKE_OPENAI,
+    "aws_key": FAKE_AWS,
+    "github_token": FAKE_GH,
+    "slack_token": "xox" + "b-" + "1234567890-" + "aB3dE5fG7hJ9",
+    "google_key": FAKE_GOOGLE,
+    "stripe_key": "sk_" + "live_" + "Zz9" * 8,
+    "razorpay_key": "rzp_" + "live_" + "Ab12" * 4,
+    "huggingface_token": "hf_" + "aB3" * 11 + "x",
+    "groq_key": "gsk_" + "Ab12" * 12,
+    "xai_key": "xai-" + "aB34" * 20,
+    "replicate_token": "r8_" + "aB3" * 12 + "x",
+    "sendgrid_key": "SG." + "aB3" * 7 + "x" + "." + "aB3" * 14 + "x",
+    "sentry_token": "sntry" + "s_" + "aB3" * 17,
+    "newrelic_key": "NRAK-" + "AB3" * 9,
+    "grafana_token": "glsa_" + "aB3d" * 8 + "_" + "0a1b2c3d",
+    "supabase_token": "sbp_" + "0a1b" * 10,
+    "uncatalogued_vendor_token": FAKE_GITLAB,
+}
+
+
+def test_key_owners_stay_in_step_with_detectors_and_vendors():
+    from leakmap.detect import key_owners
+    from leakmap.vendors import _catalog
+    exact, globs = _catalog()
+    vendor_ids = {v.id for _, v in exact + globs}
+    entries = key_owners()
+    assert {i for i, _, _ in entries} == set(KEY_EXAMPLES)
+    for entry_id, pattern, vendors in entries:
+        example = KEY_EXAMPLES[entry_id]
+        assert pattern.search(example), entry_id
+        assert "secret" in {c for c, _, _ in scan_value(example, "value")}, f"{entry_id}: no secret detector finds it"
+        for v in vendors:
+            assert v in vendor_ids or (v.endswith("-") and any(i.startswith(v) for i in vendor_ids)), f"{entry_id}: {v}"

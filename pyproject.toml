@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "leakmap"
-version = "0.1.0"
+version = "0.2.0"
 description = "See what personal data your app sends to third parties, and fail CI when a new flow appears."
 readme = "README.md"
 license = "Apache-2.0"

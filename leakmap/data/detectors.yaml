@@ -499,3 +499,31 @@ fields:
     # Not api_key/token: PostHog and Mixpanel send public project keys under those names.
     key: '(?i)^(password|passwd|pwd|client_?secret|private_?key|refresh_?token|secret_?key)$'
     confidence: high
+
+# Key formats that only one company issues, and the vendors (ids from vendors.yaml) that
+# should receive them. A credential header or cookie sent to a known vendor is skipped
+# only when it holds no key owned by someone else: an Anthropic key sent to
+# api.openai.com is reported. A vendor ending in "-" is a family ("aws-" covers aws-s3,
+# aws-ses, ...). An empty list means no vendor in the catalog issues that format.
+# Shared formats (plain "sk-", JWTs, Basic auth, opaque tokens) are not listed: they
+# cannot be attributed. Every entry needs an example in tests/test_detect.py, and the
+# example must also be found by a secret detector above.
+key_owners:
+  - {id: anthropic_key, pattern: 'sk-ant-(?:api|admin)\d{2}-', vendors: [anthropic]}
+  - {id: openai_key, pattern: 'sk-(?:proj|svcacct|admin)-', vendors: [openai]}
+  - {id: aws_key, pattern: '\b(?:AKIA|ASIA)[0-9A-Z]{16}\b', vendors: [aws-]}
+  - {id: github_token, pattern: '\b(?:gh[pousr]_[A-Za-z0-9]{36}|github_pat_)', vendors: [github]}
+  - {id: slack_token, pattern: '\bxox[baprs]-', vendors: [slack]}
+  - {id: google_key, pattern: '\bAIza[0-9A-Za-z_-]{35}', vendors: [google-, firebase-]}
+  - {id: stripe_key, pattern: '\b(?:sk|rk)_live_', vendors: [stripe]}
+  - {id: razorpay_key, pattern: '\brzp_live_', vendors: [razorpay]}
+  - {id: huggingface_token, pattern: '\bhf_[A-Za-z0-9]{34}', vendors: [huggingface]}
+  - {id: groq_key, pattern: '\bgsk_[A-Za-z0-9]{48}', vendors: [groq]}
+  - {id: xai_key, pattern: '\bxai-[A-Za-z0-9]{80}', vendors: [xai]}
+  - {id: replicate_token, pattern: '\br8_[A-Za-z0-9]{37}', vendors: [replicate]}
+  - {id: sendgrid_key, pattern: '\bSG\.[A-Za-z0-9_-]{22}\.', vendors: [sendgrid]}
+  - {id: sentry_token, pattern: '\bsntry[su]_', vendors: [sentry]}
+  - {id: newrelic_key, pattern: '\bNRAK-[A-Z0-9]{27}', vendors: [newrelic]}
+  - {id: grafana_token, pattern: '\bglsa_[A-Za-z0-9]{32}_', vendors: [grafana-cloud]}
+  - {id: supabase_token, pattern: '\bsbp_[a-f0-9]{40}', vendors: [supabase]}
+  - {id: uncatalogued_vendor_token, pattern: '\b(?:glpat-|npm_[A-Za-z0-9]{36}|pypi-AgEIcHlwaS5vcmc|shp(?:at|ca|pa|ss)_|dapi[0-9a-f]{32}|lin_api_|ntn_)', vendors: []}

@@ -54,7 +54,7 @@ A value is reported on its own only when a checksum, registry or distinctive sha
 
 **Names and addresses in free text** need a language model. `uv tool install 'leakmap[ner]'` and `leakmap run --ner` add [GLiNER's PII model](https://huggingface.co/urchade/gliner_multi_pii-v1) (Apache-2.0, runs on CPU, pinned to a commit). It adds torch to the install and 0.1–0.5 s per long text value, so it is off by default.
 
-Base64 values are decoded and scanned (Mixpanel sends events as `data=<base64 JSON>`). It looks inside JSON, JSON encoded inside JSON (common in tracing SDKs), NDJSON / Sentry envelopes, form bodies, multipart, query strings, URL paths and **OpenTelemetry protobuf** (Langfuse, Logfire, Arize, Traceloop). Detectors live in [`leakmap/data/detectors.yaml`](leakmap/data/detectors.yaml); vendors in [`leakmap/data/vendors.yaml`](leakmap/data/vendors.yaml) (127 companies).
+Base64 values are decoded and scanned (Mixpanel sends events as `data=<base64 JSON>`). It looks inside JSON, JSON encoded inside JSON (common in tracing SDKs), NDJSON / Sentry envelopes, form bodies, multipart, query strings (base64 and JSON in them too), URL paths, headers and cookies, and **OpenTelemetry protobuf** (Langfuse, Logfire, Arize, Traceloop). Detectors live in [`leakmap/data/detectors.yaml`](leakmap/data/detectors.yaml); vendors in [`leakmap/data/vendors.yaml`](leakmap/data/vendors.yaml) (127 companies).
 
 Precision comes first: a check that raises false alarms gets removed from CI. The test suite includes everyday payloads (UUIDs, trace IDs, timestamps, order IDs, tool schemas) that must produce no findings.
 
@@ -121,7 +121,7 @@ deny:                     # always fail, even if baselined
 
 ## How it works
 
-`leakmap run` starts [mitmproxy](https://mitmproxy.org) on 127.0.0.1 and runs your command with `HTTPS_PROXY` and a temporary CA set for Python, Node (`NODE_EXTRA_CA_CERTS`, `NODE_USE_ENV_PROXY`), curl and Go. Each request is inspected in memory; only the category, field path and a masked sample (`AB******4F`) are written. Bodies, headers and credentials are never stored, and the CA is deleted when the run ends.
+`leakmap run` starts [mitmproxy](https://mitmproxy.org) on 127.0.0.1 and runs your command with `HTTPS_PROXY` and a temporary CA set for Python, Node (`NODE_EXTRA_CA_CERTS`, `NODE_USE_ENV_PROXY`), curl and Go. Each request, headers included, is inspected in memory. Credential headers (`Authorization`, `x-api-key`, ...) and cookies going to a known vendor are skipped unless they hold a key another company issues (an Anthropic key sent to OpenAI is reported); going to an unclassified host they are always reported. Only the category, field path and a masked sample (`AB******4F`) are written. Bodies, headers and credentials are never stored, and the CA is deleted when the run ends.
 
 ## Limits
 

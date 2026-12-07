@@ -1,7 +1,8 @@
 """mitmproxy addon loaded by `leakmap run`.
 
 Each request is inspected in-process and only the resulting Event (categories,
-field paths, masked samples) is written. Bodies and headers are never stored.
+field paths, masked samples) is written. Headers are scanned like the body;
+bodies and headers are never stored.
 """
 
 import json
@@ -47,6 +48,7 @@ class Leakmap:
                 content_type,
                 req.get_content(strict=False) or b"",
                 form,
+                headers=list(req.headers.items(multi=True)),
             )
         except Exception:
             # Never break the app under test; record that this request was not inspected.
